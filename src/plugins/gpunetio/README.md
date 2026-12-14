@@ -57,7 +57,7 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
 - native_qp_count: device GET/PUT QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET and PUT](#gpu-initiated-get-and-put).
-- doorbell_mode: `sm_db` (default) or `sm_bf`. `sm_bf` gives the native PUT QP a dedicated BlueFlame UAR and pushes one 64 B `cp.async.bulk` WQEBB before the regular doorbell. It requires a device API build, `native_qp_count=1`, DOCA 3.6 or newer, and compute capability 9.0 or newer. Other values are rejected.
+- doorbell_mode: `sm_db` (default). `sm_bf` is rejected while BlueFlame execution is unverified: on the tested DOCA 3.6.1007 export path the BF UAR behaves as a regular 8 B SQ doorbell, so the 64 B WQE does not execute. A genuine BF mapping must be proven before this mode is re-enabled.
 
 ### GPU-initiated GET and PUT
 
@@ -119,17 +119,10 @@ while (rc == NIXL_IN_PROG) {
 // Check rc == NIXL_SUCCESS before consuming data or reusing buffers.
 ```
 
-BlueFlame is a single-flight notification mechanism. On a `doorbell_mode=sm_bf`
-backend, a publish uses the 64 B path only when the lane has exactly one
-unretired WQE; any other publish keeps the regular doorbell. The 64 B write is
-followed by the regular doorbell because DOCA 3.6 does not process a BlueFlame
-write alone reliably on the tested mlx5 deployment. GET, `flags::defer`,
-and PUTs larger than `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` return
-`NIXL_ERR_NOT_SUPPORTED` on a BlueFlame QP before a WQE is reserved. Multi-chunk
-PUTs, deferred batches, and any shape that would submit more than one 64 B
-WQEBB need the default `sm_db` mode. Host transfers, notifications, and the
-host data QPs are unchanged. The measured boundary is a 4 KiB single-flight
-PUT; multi-flight throughput and GET are out of scope.
+BlueFlame execution is not enabled. The device-side single-flight code is
+retained for the verification probe, but `doorbell_mode=sm_bf` fails at backend
+creation. The checked-in ABI and the `sm_db` path are unchanged. Host transfers,
+notifications, and the host data QPs continue to use the default mode.
 
 GET, PUT and getXferStatus support THREAD, WARP and BLOCK
 cooperation with one-dimensional blocks. WARP calls require all 32 lanes of a

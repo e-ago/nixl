@@ -244,6 +244,12 @@ main(int argc, char **argv) {
                 if (probe.createBackend("GPUNETIO", unknown, rejected) == NIXL_SUCCESS) {
                     fail("unknown doorbell_mode accepted");
                 }
+                auto single = params(target_gpu, port + 4);
+                if (probe.createBackend("GPUNETIO", single, rejected) == NIXL_SUCCESS) {
+                    fail("doorbell_mode=sm_bf accepted while BF execution is unverified");
+                }
+                std::cout << "BF_FAIL_CLOSED\n";
+                return 0;
             }
             nixlBackendH *owner_backend = nullptr, *writer_backend = nullptr;
             auto owner_params = params(target_gpu, port),
