@@ -78,6 +78,21 @@ unlockLane(GpunetioDeviceLane *lane) {
 __device__ inline void
 publish(GpunetioDeviceLane *lane) {
     if (lane->active_ticket != lane->next_retire) {
+        if (lane->blue_flame) {
+            // A BlueFlame UAR carries one 64 B WQEBB per notification. The host rejects
+            // shapes that can accumulate more than one WQE before reservation, so a
+            // multi-WQE publish here is an invariant violation rather than a fallback.
+            if (lane->active_ticket - lane->next_retire == 1 &&
+                compat::usesGpuSmDoorbell(lane->qp) &&
+                compat::submitBfOnce(lane->qp,
+                                     lane->active_ticket,
+                                     doca_gpu_dev_verbs_get_wqe_ptr(lane->qp,
+                                                                    lane->active_ticket - 1))) {
+                return;
+            }
+            failLane(lane);
+            return;
+        }
         doca_gpu_dev_verbs_submit<owned_qp_mode,
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                   DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(lane->qp,
@@ -130,6 +145,13 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     static_assert(op == operation::get || op == operation::put,
                   "Unsupported native data operation");
     static_assert(!append_dump || op == operation::get, "DUMP is only valid for GET");
+    if (lane->blue_flame &&
+        (op == operation::get || (flags & nixl::gpu::flags::defer) ||
+         bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE)) {
+        // A BlueFlame QP carries one 64 B WQEBB per notification. Reject shapes that
+        // would need the regular doorbell before reserving a slot or mutating status.
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
     constexpr uint64_t consistency_wqes = append_dump ? 1 : 0;
     if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {

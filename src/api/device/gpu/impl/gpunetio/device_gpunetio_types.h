@@ -17,7 +17,7 @@ struct doca_gpu_dev_verbs_qp;
 
 namespace nixl::gpu::impl::gpunetio {
 
-constexpr uint32_t gpunetio_device_view_abi_version = 3;
+constexpr uint32_t gpunetio_device_view_abi_version = 4;
 constexpr uint32_t gpunetio_device_view_role_local = 1;
 constexpr uint32_t gpunetio_device_view_role_remote = 2;
 constexpr uint32_t gpunetio_local_peer_slot = ~uint32_t{0};
@@ -41,6 +41,10 @@ struct alignas(16) GpunetioDeviceLane {
     // Standard GET/PUT queue capacity, cached only for a need_mcst=false QP.
     // MCST QPs keep it zero so later GETs recheck consistency. The host initializes it to zero.
     alignas(4) uint32_t capacity;
+    // Set by the host when this lane's QP owns a BlueFlame UAR. DOCA 3.6
+    // exports a BF QP with the generic GPU doorbell tag, so the device cannot
+    // infer the notification mechanism from nic_handler alone.
+    alignas(4) uint32_t blue_flame;
 };
 
 // Each prepared context retains a selected lane for the batch extension.
@@ -83,6 +87,7 @@ static_assert(sizeof(GpunetioStatusPayload) == 24);
 static_assert(sizeof(GpunetioStatusPayload) <= 60);
 static_assert(sizeof(GpunetioDeviceLane) == 48);
 static_assert(offsetof(GpunetioDeviceLane, capacity) == 40);
+static_assert(offsetof(GpunetioDeviceLane, blue_flame) == 44);
 static_assert(alignof(GpunetioDeviceLane) >= 16);
 static_assert(std::is_standard_layout_v<GpunetioDeviceLane>);
 static_assert(std::is_trivial_v<GpunetioDeviceLane>);

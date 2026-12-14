@@ -57,6 +57,7 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
 - native_qp_count: device GET/PUT QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET and PUT](#gpu-initiated-get-and-put).
+- doorbell_mode: `sm_db` (default) or `sm_bf`. `sm_bf` gives the native PUT QP a dedicated BlueFlame UAR and pushes one 64 B `cp.async.bulk` WQEBB before the regular doorbell. It requires a device API build, `native_qp_count=1`, DOCA 3.6 or newer, and compute capability 9.0 or newer. Other values are rejected.
 
 ### GPU-initiated GET and PUT
 
@@ -118,6 +119,18 @@ while (rc == NIXL_IN_PROG) {
 // Check rc == NIXL_SUCCESS before consuming data or reusing buffers.
 ```
 
+BlueFlame is a single-flight notification mechanism. On a `doorbell_mode=sm_bf`
+backend, a publish uses the 64 B path only when the lane has exactly one
+unretired WQE; any other publish keeps the regular doorbell. The 64 B write is
+followed by the regular doorbell because DOCA 3.6 does not process a BlueFlame
+write alone reliably on the tested mlx5 deployment. GET, `flags::defer`,
+and PUTs larger than `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` return
+`NIXL_ERR_NOT_SUPPORTED` on a BlueFlame QP before a WQE is reserved. Multi-chunk
+PUTs, deferred batches, and any shape that would submit more than one 64 B
+WQEBB need the default `sm_db` mode. Host transfers, notifications, and the
+host data QPs are unchanged. The measured boundary is a 4 KiB single-flight
+PUT; multi-flight throughput and GET are out of scope.
+
 GET, PUT and getXferStatus support THREAD, WARP and BLOCK
 cooperation with one-dimensional blocks. WARP calls require all 32 lanes of a
 full warp; BLOCK calls require every thread in the block. A collective call
@@ -164,7 +177,10 @@ local/remote views. Omitted/empty selects channel 0. This selector only affects
 readSession; standard operations use their explicit channel argument. Rebuild
 experimental scalar callers using `get(dst, src, bytes, channel, flags, status)`;
 the earlier extra-scratch scalar overload has been removed. This native
-context uses device-view ABI 3, distinct from the earlier ABI 2 context layout.
+context uses device-view ABI 4, distinct from the earlier ABI 3 and ABI 2 context layouts.
+ABI 4 adds the per-lane `blue_flame` flag; DOCA 3.6 exports a BlueFlame QP with the
+generic GPU doorbell tag, so the device cannot select the notification mechanism
+from `nic_handler` alone.
 Rebuild device consumers with the matching backend; layout IDs are checked for
 exact equality.
 
