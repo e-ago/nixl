@@ -43,7 +43,9 @@ prevent a stale cross-owner slot snapshot from being treated as a new request.
 and may prepost a fenced SEND behind the data prefix. It still waits for both
 data and SEND completion before reporting success and drains a preposted SEND
 before releasing an errored request. The default is 0; this option currently
-requires `data_qp_count=1`. Set both options at backend creation.
+requires `data_qp_count=1`. Set both options at backend creation. A peer's data
+then shares the notification QP, so a failed transfer from the peer also breaks
+its notifications: see [Peer failures](#peer-failures).
 
 Compact affine WRITE uses the opt-in request parameter
 `gpunetio_strided_write_v1=rows,item_size,local_stride,remote_stride`.
@@ -284,6 +286,17 @@ most 32 x 512 operations; `prepXfer` rejects larger requests with `NIXL_ERR_INVA
 Each peer has 4096 notification send buffers. A prepared request with a notification owns one
 until the request is released, and `genNotif` holds one while it sends. When all of them are owned,
 `prepXfer` and `genNotif` return `NIXL_ERR_BACKEND`.
+
+### Peer failures
+
+A failed host transfer fails the host path of the engine that posted it: its later host transfers,
+`genNotif` and `getNotifs` calls return `NIXL_ERR_BACKEND`. An error on a peer's notification QP
+fails only that peer. The QP leaves the ready state when a notification SEND to the peer fails, or, with
+`ordered_notifications=1`, when one of the peer's own transfers fails on it: for example a WRITE or
+READ with a remote key this engine has deregistered. The engine logs the error once and keeps
+serving its other peers. `getNotifs` skips the failed peer, and new transfers to it and `genNotif`
+calls for it return `NIXL_ERR_REMOTE_DISCONNECT` until the backend is recreated. A transfer this
+engine already posted to the peer still fails the engine, like any failed transfer.
 
 ### Comparing striped WRITE submission designs
 

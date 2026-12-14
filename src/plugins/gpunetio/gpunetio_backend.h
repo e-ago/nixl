@@ -243,6 +243,8 @@ private:
         std::atomic<completion_state> completionState{completion_state::IN_PROGRESS};
         nixlDocaNotif *notif = nullptr;
         uint32_t notifSlot = 0;
+        // The peer's QPs live until the engine is destroyed.
+        nixlDocaRdmaQp *peer = nullptr;
 
         nixlDocaBckndReq() : nixlBackendReqH() {}
 
@@ -268,6 +270,9 @@ private:
 
     void
     markFailed() const;
+    // Fails one peer after its notification QP returned an error CQE; the engine keeps running.
+    void
+    markPeerFailed(const std::string &remote_agent, nixlDocaRdmaQp &peer) const;
     nixl_status_t
     postStripedWrite(nixlDocaBckndReq *request, const std::string &remote_agent) const;
 

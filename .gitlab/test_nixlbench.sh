@@ -251,6 +251,11 @@ if $HAS_GPU ; then
         timeout --signal=INT --kill-after=15s 180s ./bin/nixl_gpunetio_teardown_test \
             --ports "$(for _ in 1 2 3 4 5; do get_next_tcp_port; done | paste -sd, -)"
     fi
+    # A peer's QP error fails that peer only: the target keeps serving its other peers.
+    if [ -x ./bin/nixl_gpunetio_peer_failure_test ]; then
+        timeout --signal=INT --kill-after=15s 240s ./bin/nixl_gpunetio_peer_failure_test \
+            --ports "$(for _ in $(seq 9); do get_next_tcp_port; done | paste -sd, -)"
+    fi
     # WRITE first: so far every hang was READ, and CI stops at the first failure
     for op_type in WRITE READ; do
         for initiator in $seg_types; do

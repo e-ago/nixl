@@ -32,4 +32,9 @@ if cuda_dep.found()
                                                 dependencies: [nixl_dep, nixl_infra] + cuda_dep,
                                                 include_directories: [nixl_inc_dirs, utils_inc_dirs],
                                                 install: true)
+
+        nixl_gpunetio_peer_failure_app = executable('nixl_gpunetio_peer_failure_test', 'nixl_gpunetio_peer_failure_test.cpp',
+                                                    dependencies: [nixl_dep, nixl_infra] + cuda_dep,
+                                                    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+                                                    install: true)
 endif

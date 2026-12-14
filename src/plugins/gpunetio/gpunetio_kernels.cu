@@ -1027,8 +1027,11 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                     }
 #endif
                     DOCA_GPUNETIO_VOLATILE(notif_progress->msg_num) = 0;
+                    // An error CQE means this peer's QP left RTS, which the peer can cause on its
+                    // own: with ordered notifications its WRITEs share the QP, and one that hits a
+                    // deregistered key flushes these receives. Fail that peer, not the engine.
                     if (ret < 0) {
-                        nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
+                        DOCA_GPUNETIO_VOLATILE(notif_progress->qpFailed) = 1U;
                     }
                     doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
                     mailbox.store(nullptr, cuda::std::memory_order_release);
@@ -1114,7 +1117,17 @@ kernel_progress(struct docaSlotDesc *xfer_req_ring,
                 // This QP can share its SQ with data, so a drain may have consumed the ordinal.
                 const bool notif_skipped = notif_status == 0 && notif_cqe == nullptr &&
                     nixl_gpunetio_dev_sparse_cqes() && nixl_gpunetio_dev_engine_failed(host_state);
-                if (notif_status != 0 || notif_skipped) {
+                if (notif_status < 0) {
+                    // The SEND completed in error: this peer's QP left RTS. Fail that peer only.
+                    // A transfer already posted on the QP fails through its own CQEs.
+                    DOCA_GPUNETIO_VOLATILE(notif_send_gpu->qpFailed) = 1U;
+                    // Visible to the host before the hand-off below clears qp_gpu.
+                    doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+                    printf("kernel_progress: standalone notification CQ error %d wqe %ld\n",
+                           notif_status,
+                           out_ticket);
+                } else if (notif_status != 0 || notif_skipped) {
+                    // EBUSY: the engine is exiting or already failed.
                     nixl_gpunetio_dev_mark_failed(gpu_state, host_state);
                     printf("kernel_progress: standalone notification CQ error %d wqe %ld\n",
                            notif_status,

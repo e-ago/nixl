@@ -377,6 +377,9 @@ struct docaNotif {
     uint32_t msg_num;
     docaQpProgress *qpProgress; // Shared SQ reservation protection in ordered mode.
     uint32_t consumed; // Low32 CPU-consumed receive count; independent of the CQ cursor.
+    // Hand-off result: the kernel sets it when the QP returned an error CQE. The QP has left RTS,
+    // and the host fails that peer only.
+    uint32_t qpFailed;
 };
 
 class nixlDocaConnection : public nixlBackendConnMD {
@@ -429,6 +432,10 @@ struct nixlDocaRdmaQp {
     std::unique_ptr<nixl::doca::verbs::qp> qp_notif;
     uint32_t qpn_notif;
     uint32_t rqpn_notif;
+    // Set once the notification QP returns an error CQE. The RC connection is then in error: new
+    // transfers and notifications with this peer fail with NIXL_ERR_REMOTE_DISCONNECT, while the
+    // engine keeps serving its other peers.
+    std::atomic<bool> failed{false};
     uint8_t lagTxPort = 0;
     doca_verbs_gid remote_gid{};
     uint32_t remote_lid = 0;

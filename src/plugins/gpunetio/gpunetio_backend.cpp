@@ -2252,8 +2252,12 @@ nixlDocaEngine::prepXferImpl(const nixl_xfer_op_t &operation,
         }
         rdma_qp = search->second;
     }
+    if (rdma_qp->failed.load(std::memory_order_acquire)) {
+        return NIXL_ERR_REMOTE_DISCONNECT;
+    }
 
     treq = new nixlDocaBckndReq;
+    treq->peer = rdma_qp;
     auto abandon_request = [&]() {
         for (uint32_t reserved_pos : treq->positions) {
             xferReqReserved_[reserved_pos].store(false, std::memory_order_release);
@@ -2584,6 +2588,10 @@ nixlDocaEngine::postXfer(const nixl_xfer_op_t &operation,
     if (treq->postStatus != NIXL_SUCCESS) {
         return treq->postStatus;
     }
+    // The peer failed after this request was prepared: its QPs are in error.
+    if (treq->peer != nullptr && treq->peer->failed.load(std::memory_order_acquire)) {
+        return NIXL_ERR_REMOTE_DISCONNECT;
+    }
 
     // Another engine's teardown pauses this engine only between posts, after their slots finish.
     std::shared_lock<std::shared_timed_mutex> post_gate(postGate_);
@@ -2742,6 +2750,15 @@ nixlDocaEngine::markFailed() const {
 }
 
 void
+nixlDocaEngine::markPeerFailed(const std::string &remote_agent, nixlDocaRdmaQp &peer) const {
+    if (!peer.failed.exchange(true, std::memory_order_acq_rel)) {
+        NIXL_ERROR << "GPUNETIO QP to " << remote_agent
+                   << " returned an error completion; transfers and notifications with "
+                   << remote_agent << " now fail with NIXL_ERR_REMOTE_DISCONNECT";
+    }
+}
+
+void
 nixlDocaEngine::retireRequest(nixlDocaBckndReq *request) const {
     auto state = request->completionState.load(std::memory_order_acquire);
     if (state == nixlDocaBckndReq::completion_state::COMPLETE) {
@@ -2825,16 +2842,22 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
         if (preflight_status != NIXL_SUCCESS) {
             return preflight_status;
         }
-        doca_gpu_dev_verbs_qp *notif_qp_gpu;
+        nixlDocaRdmaQp *peer;
         {
             std::lock_guard<std::mutex> qp_lock(qpLock);
             auto qp = qpMap.find(notif.first);
             if (qp == qpMap.end()) {
                 return NIXL_ERR_BACKEND;
             }
-            notif_qp_gpu = qp->second->qp_notif->get_qp_gpu_dev();
+            peer = qp->second;
         }
+        // A failed peer's receive queue holds only flushed receives.
+        if (peer->failed.load(std::memory_order_acquire)) {
+            continue;
+        }
+        doca_gpu_dev_verbs_qp *notif_qp_gpu = peer->qp_notif->get_qp_gpu_dev();
         notif_progress_cpu->consumed = notif.second->recv_pi.load();
+        notif_progress_cpu->qpFailed = 0;
         std::atomic_ref<doca_gpu_dev_verbs_qp *>(notif_progress_cpu->qp_gpu)
             .store(notif_qp_gpu, std::memory_order_release);
         while (std::atomic_ref<doca_gpu_dev_verbs_qp *>(notif_progress_cpu->qp_gpu)
@@ -2849,6 +2872,12 @@ nixlDocaEngine::getNotifs(notif_list_t &notif_list) {
             nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
         if (progress_status != NIXL_SUCCESS) {
             return progress_status;
+        }
+        // The receive CQ completes in order, so every notification the peer delivered before the
+        // error was already returned.
+        if (((volatile struct docaNotif *)notif_progress_cpu)->qpFailed != 0) {
+            markPeerFailed(notif.first, *peer);
+            continue;
         }
         num_msg = ((volatile struct docaNotif *)notif_progress_cpu)->msg_num;
         while (num_msg > 0) {
@@ -2906,8 +2935,7 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    doca_gpu_dev_verbs_qp *notif_qp_gpu;
-    docaQpProgress *notif_progress = nullptr;
+    nixlDocaRdmaQp *peer;
     {
         std::lock_guard<std::mutex> lock(qpLock);
         auto searchQp = qpMap.find(remote_agent);
@@ -2915,11 +2943,13 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
             NIXL_ERROR << "Can't find QP for remote_agent " << remote_agent;
             return NIXL_ERR_INVALID_PARAM;
         }
-        notif_qp_gpu = searchQp->second->qp_notif->get_qp_gpu_dev();
-        if (orderedNotifications_) {
-            notif_progress = searchQp->second->progress_gpu;
-        }
+        peer = searchQp->second;
     }
+    if (peer->failed.load(std::memory_order_acquire)) {
+        return NIXL_ERR_REMOTE_DISCONNECT;
+    }
+    doca_gpu_dev_verbs_qp *notif_qp_gpu = peer->qp_notif->get_qp_gpu_dev();
+    docaQpProgress *notif_progress = orderedNotifications_ ? peer->progress_gpu : nullptr;
 
     std::string newMsg = msg_tag_start + std::to_string((int)msg.size()) + msg_tag_end + msg;
     if (!notif->acquireSendSlot(slot)) {
@@ -2937,6 +2967,7 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
     std::lock_guard<std::mutex> lock(notifSendLock);
     nixl::doca::cudaDeviceGuard cuda_device(gdevs[0].first);
     notif_send_cpu->qpProgress = notif_progress;
+    notif_send_cpu->qpFailed = 0;
     ((volatile struct docaNotif *)notif_send_cpu)->msg_buf = msg_buf;
     ((volatile struct docaNotif *)notif_send_cpu)->msg_lkey = notif->send_mr->get_lkey();
     ((volatile struct docaNotif *)notif_send_cpu)->msg_size = newMsg.size();
@@ -2956,7 +2987,15 @@ nixlDocaEngine::genNotif(const std::string &remote_agent, const std::string &msg
             return NIXL_ERR_BACKEND;
         }
     }
+    // The SEND completed, in error or not, so the NIC no longer reads the buffer.
     notif->releaseSendSlot(slot);
+    // The wait above reads qp_gpu without ordering: read the kernel's result after it.
+    std::atomic_thread_fence(std::memory_order_acquire);
 
-    return nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    const nixl_status_t status = nixl::gpunetio::completionStatus(&host_state_cpu_->failed);
+    if (status == NIXL_SUCCESS && ((volatile struct docaNotif *)notif_send_cpu)->qpFailed != 0) {
+        markPeerFailed(remote_agent, *peer);
+        return NIXL_ERR_REMOTE_DISCONNECT;
+    }
+    return status;
 }
