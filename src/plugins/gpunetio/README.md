@@ -57,12 +57,12 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
 - native_qp_count: device GET/PUT QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET and PUT](#gpu-initiated-get-and-put).
-- doorbell_mode: `sm_db` (default) or `sm_bf`. `sm_bf` gives the native PUT QP a dedicated BlueFlame UAR and pushes one 64 B `cp.async.bulk` WQEBB before the regular doorbell. It requires a device API build, `native_qp_count=1`, DOCA 3.6 or newer, and compute capability 9.0 or newer. Other values are rejected.
+- doorbell_mode: `sm_db` (default) or `sm_bf`. `sm_bf` gives the native PUT QP a dedicated BlueFlame UAR and lets thread (0, 0, 0) push a 64 B work request before ringing the regular doorbell. It requires a device API build, `native_qp_count=1`, DOCA 3.6 or newer, and compute capability 9.0 or newer. Other values are rejected.
 
 ### GPU-initiated GET and PUT
 
-Build with `-Dgpunetio_device_api=enabled` (DOCA 3.5 or newer). Every GPUNETIO
-backend then supports GPU-initiated GET and PUT together with host transfer requests and
+Build with `-Dgpunetio_device_api=enabled` (DOCA 3.5 or newer). By default, the GPUNETIO
+backend supports GPU-initiated GET and PUT together with host transfer requests and
 notifications: one agent, one backend and one memory registration serve both.
 GET reads registered remote VRAM or Host memory into local VRAM of the backend's
 GPU. PUT writes registered local VRAM to registered remote VRAM or pinned Host memory.
@@ -120,10 +120,14 @@ while (rc == NIXL_IN_PROG) {
 ```
 
 BlueFlame is a single-flight notification mechanism. On a `doorbell_mode=sm_bf`
-backend, a publish uses the 64 B path only when the lane has exactly one
-unretired WQE; any other publish keeps the regular doorbell. The 64 B write is
-followed by the regular doorbell because DOCA 3.6 does not process a BlueFlame
-write alone reliably on the tested mlx5 deployment. GET, `flags::defer`,
+backend, a PUT waits for any previous PUT on its channel to complete before
+reserving a new slot. This also covers requests submitted without a status.
+Only thread (0, 0, 0) of each block uses the shared 64 B staging buffer.
+Other issuers use the regular doorbell on the same queue. This keeps staging
+private even when a block uses multiple engines. The SDK follows a BlueFlame
+write with a doorbell record update and a regular doorbell. Build the consumer
+with DOCA 3.6 or newer and a TMA-capable GPU target.
+GET, readSession acquisition, `flags::defer`,
 and PUTs larger than `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` return
 `NIXL_ERR_NOT_SUPPORTED` on a BlueFlame QP before a WQE is reserved. Multi-chunk
 PUTs, deferred batches, and any shape that would submit more than one 64 B

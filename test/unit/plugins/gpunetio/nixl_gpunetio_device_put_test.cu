@@ -18,7 +18,7 @@
 namespace {
 constexpr size_t payload = 64, guard = 64, bytes = guard + 128 * payload + guard;
 // DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE is 1 GiB; a larger PUT spans multiple WQEs.
-constexpr size_t bf_payload = 4096, bf_max_transfer = size_t{1} << 30;
+constexpr size_t bf_max_transfer = size_t{1} << 30;
 
 [[noreturn]] void
 fail(const std::string &message) {
@@ -48,7 +48,12 @@ value(unsigned group, unsigned index, unsigned seed) {
 
 template<nixl::gpu::level_t level>
 __global__ void
-transfer(nixlMemViewH local, nixlMemViewH remote, uint8_t *source, unsigned seed, int *error) {
+transfer(nixlMemViewH local,
+         nixlMemViewH remote,
+         uint8_t *source,
+         unsigned seed,
+         int *error,
+         bool blueflame) {
     using namespace nixl::gpu;
     const unsigned group = level == level_t::THREAD ?
         threadIdx.x :
@@ -77,8 +82,10 @@ transfer(nixlMemViewH local, nixlMemViewH remote, uint8_t *source, unsigned seed
     for (unsigned i = member; i < payload; i += width) {
         source[offset + i] = value(group, i, seed);
     }
-    auto rc = put<level>(
-        {local, 0, offset}, {remote, 0, offset}, payload / 2, group % 2, flags::defer, nullptr);
+    const unsigned channel = blueflame ? 0 : group % 2;
+    const uint64_t flags = blueflame ? 0 : nixl::gpu::flags::defer;
+    auto rc =
+        put<level>({local, 0, offset}, {remote, 0, offset}, payload / 2, channel, flags, nullptr);
     if (rc != NIXL_IN_PROG) {
         atomicExch(error, 1);
         return;
@@ -86,7 +93,7 @@ transfer(nixlMemViewH local, nixlMemViewH remote, uint8_t *source, unsigned seed
     rc = put<level>({local, 0, offset + payload / 2},
                     {remote, 0, offset + payload / 2},
                     payload / 2,
-                    group % 2,
+                    channel,
                     0,
                     status);
     if (rc != NIXL_IN_PROG) {
@@ -107,27 +114,6 @@ transfer(nixlMemViewH local, nixlMemViewH remote, uint8_t *source, unsigned seed
     __threadfence_system();
 }
 
-// Exactly one unretired WQE: the only shape a single-flight BlueFlame QP accepts.
-__global__ void
-bfSingleFlight(nixlMemViewH local, nixlMemViewH remote, uint8_t *source, int *error) {
-    using namespace nixl::gpu;
-    for (unsigned i = threadIdx.x; i < bf_payload; i += blockDim.x) {
-        source[i] = value(0, i, 71);
-    }
-    xferStatusH status{};
-    auto rc = put<level_t::THREAD>({local, 0, 0}, {remote, 0, 0}, bf_payload, 0, 0, &status);
-    if (rc != NIXL_IN_PROG) {
-        atomicExch(error, 10);
-        return;
-    }
-    for (unsigned attempt = 0; attempt < 1000000 && rc == NIXL_IN_PROG; ++attempt) {
-        rc = getXferStatus<level_t::THREAD>(status);
-    }
-    if (rc != NIXL_SUCCESS) {
-        atomicExch(error, 11);
-    }
-}
-
 // Deferred and multi-chunk shapes must fail before reserving a WQE; the lane stays usable.
 __global__ void
 bfRejections(nixlMemViewH local, nixlMemViewH remote, int *error) {
@@ -143,17 +129,9 @@ bfRejections(nixlMemViewH local, nixlMemViewH remote, int *error) {
         atomicExch(error, 21);
         return;
     }
-    xferStatusH status{};
-    rc = put<level_t::THREAD>({local, 0, 0}, {remote, 0, 0}, 64, 0, 0, &status);
-    if (rc != NIXL_IN_PROG) {
+    if (get<level_t::THREAD>({local, 0, 0}, {remote, 0, 0}, 64, 0, 0, nullptr) !=
+        NIXL_ERR_NOT_SUPPORTED) {
         atomicExch(error, 22);
-        return;
-    }
-    for (unsigned attempt = 0; attempt < 1000000 && rc == NIXL_IN_PROG; ++attempt) {
-        rc = getXferStatus<level_t::THREAD>(status);
-    }
-    if (rc != NIXL_SUCCESS) {
-        atomicExch(error, 23);
     }
 }
 
@@ -164,9 +142,10 @@ launch(nixlMemViewH local,
        uint8_t *source,
        unsigned seed,
        int *error,
-       cudaStream_t stream) {
+       cudaStream_t stream,
+       bool blueflame) {
     transfer<level><<<level == nixl::gpu::level_t::THREAD ? 1 : 2, 128, 0, stream>>>(
-        local, remote, source, seed, error);
+        local, remote, source, seed, error, blueflame);
 }
 } // namespace
 
@@ -205,6 +184,9 @@ main(int argc, char **argv) {
 
         // Load PUT kernels before starting the resident backend progress kernel.
         cudaFuncAttributes attributes{};
+        if (blueflame) {
+            check(cudaFuncGetAttributes(&attributes, bfRejections), "load rejection kernel");
+        }
         check(cudaFuncGetAttributes(&attributes, transfer<nixl::gpu::level_t::THREAD>),
               "load THREAD kernel");
         check(cudaFuncGetAttributes(&attributes, transfer<nixl::gpu::level_t::WARP>),
@@ -283,50 +265,8 @@ main(int argc, char **argv) {
             cudaStream_t stream;
             check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
             if (blueflame) {
-                std::vector<uint8_t> expected(bf_payload), received(bf_payload);
-                for (unsigned i = 0; i < bf_payload; ++i) {
-                    expected[i] = value(0, i, 71);
-                }
-                check(cudaSetDevice(target_gpu), "select target for BF initialization");
-                if (host_target) {
-                    std::fill(target, target + bf_payload, 0xd7);
-                } else {
-                    check(cudaMemset(target, 0xd7, bf_payload), "poison BF target");
-                }
-                check(cudaSetDevice(source_gpu), "select source for BF PUT");
-                check(cudaMemset(device_error, 0, sizeof(int)), "reset BF result");
-                bfSingleFlight<<<1, 1, 0, stream>>>(
-                    local_view, remote_view, source, device_error);
-                check(cudaGetLastError(), "launch BF PUT");
-                check(cudaStreamSynchronize(stream), "complete BF PUT");
                 int error = 0;
-                check(cudaMemcpy(&error, device_error, sizeof(error), cudaMemcpyDeviceToHost),
-                      "read BF result");
-                if (error) {
-                    fail("BF single-flight device status " + std::to_string(error));
-                }
-                check(cudaSetDevice(target_gpu), "select target for BF verification");
-                if (host_target) {
-                    std::copy(target, target + bf_payload, received.begin());
-                } else {
-                    check(cudaMemcpy(received.data(), target, bf_payload, cudaMemcpyDeviceToHost),
-                          "read BF target");
-                }
-                if (received != expected) {
-                    size_t first = 0;
-                    while (first < bf_payload && received[first] == expected[first]) {
-                        ++first;
-                    }
-                    fail("BF single-flight payload mismatch at " + std::to_string(first) + ": got " +
-                         std::to_string(received[first]) + " want " +
-                         std::to_string(expected[first]) + " (received bytes " +
-                         std::to_string(std::count_if(received.begin(),
-                                                      received.end(),
-                                                      [](uint8_t byte) { return byte == 0xd7; })) +
-                         " are still poison)");
-                }
-                check(cudaSetDevice(source_gpu), "select source for BF rejection");
-                check(cudaMemset(device_error, 0, sizeof(int)), "reset BF rejection result");
+                check(cudaMemsetAsync(device_error, 0, sizeof(int), stream), "reset BF result");
                 bfRejections<<<1, 1, 0, stream>>>(local_view, remote_view, device_error);
                 check(cudaGetLastError(), "launch BF rejection");
                 check(cudaStreamSynchronize(stream), "complete BF rejection");
@@ -335,87 +275,91 @@ main(int argc, char **argv) {
                 if (error) {
                     fail("BF rejection device status " + std::to_string(error));
                 }
-                std::cout << "PASS BF single-flight PUT, defer/multi-chunk rejection; target="
-                          << memory << '\n';
-            } else {
-                using launch_fn =
-                    void (*)(nixlMemViewH, nixlMemViewH, uint8_t *, unsigned, int *, cudaStream_t);
+            }
+            using launch_fn = void (*)(
+                nixlMemViewH, nixlMemViewH, uint8_t *, unsigned, int *, cudaStream_t, bool);
 
-                struct testCase {
-                    const char *name;
-                    unsigned groups;
-                    unsigned seed;
-                    launch_fn run;
-                };
+            struct testCase {
+                const char *name;
+                unsigned groups;
+                unsigned seed;
+                launch_fn run;
+            };
 
-                const std::array cases = {
-                    testCase{"THREAD", 128, 11, launch<nixl::gpu::level_t::THREAD>},
-                    testCase{"WARP", 8, 29, launch<nixl::gpu::level_t::WARP>},
-                    testCase{"BLOCK", 2, 53, launch<nixl::gpu::level_t::BLOCK>}};
-                std::vector<uint8_t> expected(bytes), poison(bytes), source_poison(bytes),
-                    received(bytes);
-                for (const auto &test : cases) {
-                    std::fill(expected.begin(), expected.end(), 0xc3);
-                    poison = expected;
-                    std::fill(source_poison.begin(), source_poison.end(), 0xd7);
-                    for (unsigned group = 0; group < test.groups; ++group) {
-                        for (unsigned i = 0; i < payload; ++i) {
-                            const auto offset = guard + group * payload + i;
-                            expected[offset] = value(group, i, test.seed);
-                            poison[offset] = expected[offset] ^ 0xff;
-                            source_poison[offset] = poison[offset];
-                        }
+            const std::array cases = {
+                testCase{"THREAD", 128, 11, launch<nixl::gpu::level_t::THREAD>},
+                testCase{"WARP", 8, 29, launch<nixl::gpu::level_t::WARP>},
+                testCase{"BLOCK", 2, 53, launch<nixl::gpu::level_t::BLOCK>}};
+            std::vector<uint8_t> expected(bytes), poison(bytes), source_poison(bytes),
+                received(bytes);
+            for (const auto &test : cases) {
+                std::fill(expected.begin(), expected.end(), 0xc3);
+                poison = expected;
+                std::fill(source_poison.begin(), source_poison.end(), 0xd7);
+                for (unsigned group = 0; group < test.groups; ++group) {
+                    for (unsigned i = 0; i < payload; ++i) {
+                        const auto offset = guard + group * payload + i;
+                        expected[offset] = value(group, i, test.seed);
+                        poison[offset] = expected[offset] ^ 0xff;
+                        source_poison[offset] = poison[offset];
                     }
-                    cudaGraph_t graph;
-                    cudaGraphExec_t executable;
-                    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin capture");
-                    test.run(local_view, remote_view, source, test.seed, device_error, stream);
-                    check(cudaGetLastError(), "capture PUT");
-                    check(cudaStreamEndCapture(stream, &graph), "end capture");
-                    check(cudaGraphInstantiate(&executable, graph, 0), "instantiate graph");
-                    for (unsigned replay = 0; replay < 4; ++replay) {
-                        check(cudaSetDevice(target_gpu), "select target for initialization");
-                        if (host_target) {
-                            std::copy(poison.begin(), poison.end(), target);
-                        } else {
-                            check(cudaMemcpy(target, poison.data(), bytes, cudaMemcpyHostToDevice),
-                                  "poison target");
-                            check(cudaStreamSynchronize(nullptr), "complete target initialization");
-                        }
-                        check(cudaSetDevice(source_gpu), "select source for PUT");
-                        check(cudaMemcpyAsync(
-                                  source, source_poison.data(), bytes, cudaMemcpyHostToDevice, stream),
-                              "poison source");
-                        check(cudaMemsetAsync(device_error, 0, sizeof(int), stream), "reset result");
-                        if (!replay) {
-                            test.run(local_view, remote_view, source, test.seed, device_error, stream);
-                        } else {
-                            check(cudaGraphLaunch(executable, stream), "replay PUT graph");
-                        }
-                        check(cudaGetLastError(), "launch PUT");
-                        check(cudaStreamSynchronize(stream), "complete PUT");
-                        int error = 0;
-                        check(cudaMemcpy(&error, device_error, sizeof(error), cudaMemcpyDeviceToHost),
-                              "read result");
-                        if (error) {
-                            fail(std::string(test.name) + " device status " + std::to_string(error));
-                        }
-                        check(cudaSetDevice(target_gpu), "select target for verification");
-                        if (host_target) {
-                            std::copy(target, target + bytes, received.begin());
-                        } else {
-                            check(cudaMemcpy(received.data(), target, bytes, cudaMemcpyDeviceToHost),
-                                  "read target");
-                        }
-                        if (received != expected) {
-                            fail(std::string(test.name) + " payload/guard mismatch");
-                        }
-                        check(cudaSetDevice(source_gpu), "restore source GPU");
-                    }
-                    check(cudaGraphExecDestroy(executable), "destroy executable");
-                    check(cudaGraphDestroy(graph), "destroy graph");
-                    std::cout << "PASS " << test.name << " PUT and Graph; target=" << memory << '\n';
                 }
+                cudaGraph_t graph;
+                cudaGraphExec_t executable;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin capture");
+                test.run(
+                    local_view, remote_view, source, test.seed, device_error, stream, blueflame);
+                check(cudaGetLastError(), "capture PUT");
+                check(cudaStreamEndCapture(stream, &graph), "end capture");
+                check(cudaGraphInstantiate(&executable, graph, 0), "instantiate graph");
+                for (unsigned replay = 0; replay < 4; ++replay) {
+                    check(cudaSetDevice(target_gpu), "select target for initialization");
+                    if (host_target) {
+                        std::copy(poison.begin(), poison.end(), target);
+                    } else {
+                        check(cudaMemcpy(target, poison.data(), bytes, cudaMemcpyHostToDevice),
+                              "poison target");
+                        check(cudaStreamSynchronize(nullptr), "complete target initialization");
+                    }
+                    check(cudaSetDevice(source_gpu), "select source for PUT");
+                    check(cudaMemcpyAsync(
+                              source, source_poison.data(), bytes, cudaMemcpyHostToDevice, stream),
+                          "poison source");
+                    check(cudaMemsetAsync(device_error, 0, sizeof(int), stream), "reset result");
+                    if (!replay) {
+                        test.run(local_view,
+                                 remote_view,
+                                 source,
+                                 test.seed,
+                                 device_error,
+                                 stream,
+                                 blueflame);
+                    } else {
+                        check(cudaGraphLaunch(executable, stream), "replay PUT graph");
+                    }
+                    check(cudaGetLastError(), "launch PUT");
+                    check(cudaStreamSynchronize(stream), "complete PUT");
+                    int error = 0;
+                    check(cudaMemcpy(&error, device_error, sizeof(error), cudaMemcpyDeviceToHost),
+                          "read result");
+                    if (error) {
+                        fail(std::string(test.name) + " device status " + std::to_string(error));
+                    }
+                    check(cudaSetDevice(target_gpu), "select target for verification");
+                    if (host_target) {
+                        std::copy(target, target + bytes, received.begin());
+                    } else {
+                        check(cudaMemcpy(received.data(), target, bytes, cudaMemcpyDeviceToHost),
+                              "read target");
+                    }
+                    if (received != expected) {
+                        fail(std::string(test.name) + " payload/guard mismatch");
+                    }
+                    check(cudaSetDevice(source_gpu), "restore source GPU");
+                }
+                check(cudaGraphExecDestroy(executable), "destroy executable");
+                check(cudaGraphDestroy(graph), "destroy graph");
+                std::cout << "PASS " << test.name << " PUT and Graph; target=" << memory << '\n';
             }
             check(cudaStreamDestroy(stream), "destroy stream");
             writer.releaseMemView(remote_view);
