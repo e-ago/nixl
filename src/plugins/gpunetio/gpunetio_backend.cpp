@@ -491,12 +491,6 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
                 "doorbell_mode=sm_bf requires compute capability 9.0 or newer");
         }
 #endif
-        // The DOCA 3.6.1007 export maps the BlueFlame UAR as a regular 8 B SQ
-        // doorbell on the tested SM100 path: the 64 B WQE never executes and
-        // the NIC fetches the SQ WQE instead. Fail closed until a genuine BF
-        // mapping is verified on the target platform.
-        throw std::invalid_argument(
-            "doorbell_mode=sm_bf is disabled: BlueFlame WQE execution is unverified; use sm_db");
     }
     NIXL_INFO << "WRITE data QPs per peer: " << dataQpCount_;
     NIXL_INFO << "Device GET QPs per peer: " << nativeQpCount_;
