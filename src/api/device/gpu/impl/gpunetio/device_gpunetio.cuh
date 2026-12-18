@@ -60,6 +60,14 @@ validView(const GpunetioDeviceView *view, uint32_t role) {
 // the lane needs only acquire ordering: unlockLane's release store publishes.
 inline constexpr auto owned_qp_mode = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
 
+// PUT publishes its source stores at GPU scope. Everything the NIC reads for a PUT is in
+// the memory of the backend's GPU: local views must be VRAM of that GPU, and the SQ and
+// its doorbell record are allocated there too, so a store only has to reach GPU scope
+// before the doorbell. The submissions below already release at that scope
+// (DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU) before the doorbell or the BlueFlame copy.
+// A PUT source in host memory would need system scope.
+inline constexpr auto putReleaseScope = cuda::thread_scope_device;
+
 __device__ inline void
 failLane(GpunetioDeviceLane *lane) {
     deviceAtomic(lane->failed).store(1, cuda::memory_order_relaxed);
@@ -219,8 +227,8 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                 }
                 doca_gpu_dev_verbs_mark_wqes_ready<owned_qp_mode>(lane->qp, ticket, ticket);
                 lane->active_ticket = ticket + 1;
-                // Publish this thread's payload and SQ stores before either doorbell.
-                cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+                // Both submissions release this thread's payload and SQ stores at GPU scope
+                // before the BlueFlame copy or the doorbell (see putReleaseScope).
                 if (stage) {
                     doca_gpu_dev_verbs_submit_bf<owned_qp_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>(
                         lane->qp, ticket + 1, &staged);
@@ -362,11 +370,9 @@ submit(const memViewElem &local,
     auto *lane = r->context->channels + channel;
     // The host sets the doorbell mode when it binds the lane: read it once, outside the lock.
     const bool blue_flame = lane->blue_flame;
-    if constexpr (op == operation::put && level == level_t::THREAD) {
-        if (!blue_flame) {
-            __threadfence_system();
-        }
-    }
+    // A THREAD producer needs no fence of its own: the SDK's GPU-scope release before the
+    // doorbell covers its source stores, and a deferred PUT reaches a later publisher through
+    // the lane's release/acquire (see putReleaseScope).
     auto phase = deviceAtomic(lane->phase);
     // Retry without sleeping: a nanosleep backoff measured slower
     // with 128 THREAD callers sharing one channel.
@@ -504,10 +510,10 @@ put(const memViewElem &src,
     xferStatusH *status) {
 #if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
     if constexpr (level != level_t::GRID) {
-        // Each collective producer publishes its stores before the leader posts.
-        // A THREAD producer publishes on its selected doorbell path.
+        // Each collective producer releases its stores before the leader posts.
+        // A THREAD producer is covered by the doorbell path (see putReleaseScope).
         if constexpr (level != level_t::THREAD) {
-            __threadfence_system();
+            cuda::atomic_thread_fence(cuda::memory_order_release, putReleaseScope);
         }
         sync<level>();
         nixl_status_t result = NIXL_IN_PROG;
