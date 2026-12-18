@@ -189,7 +189,10 @@ submitLockedImpl(GpunetioDeviceLane *lane,
         const size_t chunk = remaining < DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE ?
             remaining :
             DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
-        ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(qp, 1);
+        // The capacity check above retired this slot's previous WQE, which is what the SDK's
+        // availability check would poll the CQ for.
+        ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(
+            qp, 1, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_AVAILABILITY_CHECK);
         auto *wqe = doca_gpu_dev_verbs_get_wqe_ptr(qp, ticket);
         // Signal each transfer; completion is checked in FIFO order.
         constexpr auto ctrl = DOCA_GPUNETIO_MLX5_WQE_CTRL_CQ_UPDATE;
@@ -256,7 +259,8 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                 }
             } while (lane->active_ticket - lane->next_retire >= capacity - 1);
         }
-        ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(qp, 1);
+        ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(
+            qp, 1, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_SKIP_AVAILABILITY_CHECK);
         doca_gpu_dev_verbs_wqe_prepare_dump(qp,
                                             doca_gpu_dev_verbs_get_wqe_ptr(qp, ticket),
                                             ticket,
