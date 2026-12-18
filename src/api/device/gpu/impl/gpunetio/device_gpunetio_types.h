@@ -17,7 +17,7 @@ struct doca_gpu_dev_verbs_qp;
 
 namespace nixl::gpu::impl::gpunetio {
 
-constexpr uint32_t gpunetio_device_view_abi_version = 4;
+constexpr uint32_t gpunetio_device_view_abi_version = 5;
 constexpr uint32_t gpunetio_device_view_role_local = 1;
 constexpr uint32_t gpunetio_device_view_role_remote = 2;
 constexpr uint32_t gpunetio_local_peer_slot = ~uint32_t{0};
@@ -70,9 +70,12 @@ struct GpunetioDeviceView {
     uint64_t count;
     uint64_t context_cookie;
     uint32_t execution_gpu;
-    uint32_t reserved;
+    // Copies of context->channel_count and context->channels: standard operations reach
+    // their lane without loading the context first.
+    uint32_t channel_count;
     const GpunetioViewElem *elems;
     GpunetioDeviceContext *context;
+    GpunetioDeviceLane *channels;
 };
 
 struct GpunetioStatusPayload {

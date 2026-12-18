@@ -45,11 +45,10 @@ rangeIsValid(uint64_t base, uint64_t length, size_t offset, size_t bytes, uint64
     return *address <= ~uint64_t{0} - bytes64;
 }
 
-// The context's channels are checked by the caller, after it loads the context.
 __device__ inline bool
 validView(const GpunetioDeviceView &view, uint32_t role) {
     return view.abi_version == gpunetio_device_view_abi_version && view.role == role &&
-        view.context_cookie && view.context && view.elems;
+        view.context_cookie && view.channels && view.elems;
 }
 
 #if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
@@ -345,9 +344,9 @@ submit(const memViewElem &local,
     if (flags & ~nixl::gpu::flags::defer) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    // Validation reads the views, then their context and elements, then the lane. None of it
-    // is in L1 after the previous call's acquire, so each level's loads are issued together,
-    // before any of its checks: three L2 round trips instead of one per dependent field.
+    // Validation reads the views, then their elements and the lane. None of it is in L1 after
+    // the previous call's acquire, so each level's loads are issued together, before any of
+    // its checks: two L2 round trips instead of one per dependent field.
     const auto *r = static_cast<const GpunetioDeviceView *>(remote.mvh);
     const auto *l = static_cast<const GpunetioDeviceView *>(local.mvh);
     GpunetioDeviceView rv{}, lv{};
@@ -376,35 +375,33 @@ submit(const memViewElem &local,
     if (!r || !l || !bytes || !validView(rv, gpunetio_device_view_role_remote) ||
         !validView(lv, gpunetio_device_view_role_local) || remote.index >= rv.count ||
         local.index >= lv.count || lv.context_cookie != rv.context_cookie ||
-        lv.execution_gpu != rv.execution_gpu) {
+        lv.execution_gpu != rv.execution_gpu || lv.channels != rv.channels ||
+        channel >= rv.channel_count) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const GpunetioDeviceContext context = *rv.context;
-    const GpunetioDeviceLane *const local_channels = lv.context->channels;
+    auto *lane = rv.channels + channel;
+    // The host sets the QP and the doorbell mode when it binds the lane: read both once,
+    // before taking the lane, so the locked path does not wait for them.
+    auto *const qp = lane->qp;
+    const bool blue_flame = lane->blue_flame;
     const GpunetioViewElem re = rv.elems[remote.index];
     const GpunetioViewElem le = lv.elems[local.index];
+    // A THREAD producer needs no fence of its own: the SDK's GPU-scope release before the
+    // doorbell covers its source stores, and a deferred PUT reaches a later publisher through
+    // the lane's release/acquire (see putReleaseScope).
+    auto phase = deviceAtomic(lane->phase);
+    // The first load is issued with the element loads, before their checks.
+    uint32_t previous = phase.load(cuda::memory_order_acquire);
     uint64_t ra, la;
-    if (!context.channels || channel >= context.channel_count ||
-        local_channels != context.channels || !re.valid ||
-        re.peer_slot != gpunetio_remote_peer_slot ||
+    if (!re.valid || re.peer_slot != gpunetio_remote_peer_slot ||
         !rangeIsValid(re.base, re.length, remote.offset, bytes, &ra) || !le.valid ||
         le.peer_slot != gpunetio_local_peer_slot ||
         !rangeIsValid(le.base, le.length, local.offset, bytes, &la)) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    auto *lane = context.channels + channel;
-    // The host sets the QP and the doorbell mode when it binds the lane: read both once,
-    // before taking the lane, so the locked path does not wait for them.
-    auto *const qp = lane->qp;
-    const bool blue_flame = lane->blue_flame;
-    // A THREAD producer needs no fence of its own: the SDK's GPU-scope release before the
-    // doorbell covers its source stores, and a deferred PUT reaches a later publisher through
-    // the lane's release/acquire (see putReleaseScope).
-    auto phase = deviceAtomic(lane->phase);
     // Retry without sleeping: a nanosleep backoff measured slower
     // with 128 THREAD callers sharing one channel.
-    for (;;) {
-        uint32_t previous = phase.load(cuda::memory_order_acquire);
+    for (;; previous = phase.load(cuda::memory_order_acquire)) {
         if (previous == gpunetio_lane_phase_failed) {
             return NIXL_ERR_BACKEND;
         }

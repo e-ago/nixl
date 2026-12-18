@@ -180,10 +180,11 @@ local/remote views. Omitted/empty selects channel 0. This selector only affects
 readSession; standard operations use their explicit channel argument. Rebuild
 experimental scalar callers using `get(dst, src, bytes, channel, flags, status)`;
 the earlier extra-scratch scalar overload has been removed. This native
-context uses device-view ABI 4, distinct from the earlier ABI 3 and ABI 2 context layouts.
+context uses device-view ABI 5, distinct from the earlier ABI 4, 3 and 2 context layouts.
 ABI 4 adds the per-lane `blue_flame` flag; DOCA 3.6 exports a BlueFlame QP with the
 generic GPU doorbell tag, so the device cannot select the notification mechanism
-from `nic_handler` alone.
+from `nic_handler` alone. ABI 5 copies the context's channel array and count into each
+view, so standard operations reach their lane without loading the context.
 Rebuild device consumers with the matching backend; layout IDs are checked for
 exact equality.
 

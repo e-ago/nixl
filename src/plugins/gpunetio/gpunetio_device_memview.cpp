@@ -258,6 +258,8 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
         header.elems = static_cast<GpunetioViewElem *>(storage.elements.get());
         header.context =
             static_cast<GpunetioDeviceContext *>(nativeState_->context.get()) + channel;
+        header.channels = static_cast<GpunetioDeviceLane *>(nativeState_->lane.get());
+        header.channel_count = nativeState_->laneCount;
         const auto stream = nativeState_->stream->stream;
         if (!copyOnStream(stream,
                           storage.elements.get(),
