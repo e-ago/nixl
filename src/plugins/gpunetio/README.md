@@ -196,7 +196,10 @@ data, wait for its status (or a later GET's status on the same channel) to retur
 contract below.
 
 PUT publishes source stores from every participating thread before the leader
-posts the WRITE. Keep source buffers unchanged and registered until their PUT
+posts the WRITE. It publishes them at GPU scope: the source, the send queue and
+its doorbell record are all in the memory of the backend's GPU. Source data
+written by other threads or CTAs must be visible at GPU scope to the calling
+thread before the PUT. Keep source buffers unchanged and registered until their PUT
 status, or a later request's status on the same channel, returns `NIXL_SUCCESS`.
 That completion permits local source reuse. A remote GPU consumer requires its
 own visibility protocol before reading the target; local PUT completion alone
