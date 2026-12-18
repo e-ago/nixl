@@ -444,23 +444,22 @@ pollStatus(xferStatusH &status) {
         return NIXL_SUCCESS;
     }
     auto phase = deviceAtomic(lane->phase);
-    uint32_t previous = phase.load(cuda::memory_order_acquire);
-    if (previous == gpunetio_lane_phase_failed) {
-        // Acquiring FAILED also acquires the successfully checked prefix before the error.
-        const auto result =
-            payload->ticket < deviceAtomic(lane->next_retire).load(cuda::memory_order_acquire) ?
-            NIXL_SUCCESS :
-            NIXL_ERR_BACKEND;
-        payload->cached_status = result;
-        return result;
-    }
-    if (previous != gpunetio_lane_phase_posted) {
-        return NIXL_IN_PROG;
-    }
+    // Only a POSTED lane has requests to retire: exchange it directly. A failed exchange
+    // returns the phase, with the same acquire as a load.
+    uint32_t previous = gpunetio_lane_phase_posted;
     if (!phase.compare_exchange_strong(previous,
                                        gpunetio_lane_phase_scalar,
                                        cuda::memory_order_acquire,
                                        cuda::memory_order_acquire)) {
+        if (previous == gpunetio_lane_phase_failed) {
+            // Acquiring FAILED also acquires the successfully checked prefix before the error.
+            const auto result =
+                payload->ticket < deviceAtomic(lane->next_retire).load(cuda::memory_order_acquire) ?
+                NIXL_SUCCESS :
+                NIXL_ERR_BACKEND;
+            payload->cached_status = result;
+            return result;
+        }
         return NIXL_IN_PROG;
     }
     // Retire every completed CQE, not only this request's, so other pollers resolve
