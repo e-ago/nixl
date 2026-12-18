@@ -45,10 +45,11 @@ rangeIsValid(uint64_t base, uint64_t length, size_t offset, size_t bytes, uint64
     return *address <= ~uint64_t{0} - bytes64;
 }
 
+// The context's channels are checked by the caller, after it loads the context.
 __device__ inline bool
-validView(const GpunetioDeviceView *view, uint32_t role) {
-    return view && view->abi_version == gpunetio_device_view_abi_version && view->role == role &&
-        view->context_cookie && view->context && view->context->channels && view->elems;
+validView(const GpunetioDeviceView &view, uint32_t role) {
+    return view.abi_version == gpunetio_device_view_abi_version && view.role == role &&
+        view.context_cookie && view.context && view.elems;
 }
 
 #if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
@@ -329,6 +330,18 @@ submit(const memViewElem &local,
     if (flags & ~nixl::gpu::flags::defer) {
         return NIXL_ERR_INVALID_PARAM;
     }
+    // Validation reads the views, then their context and elements, then the lane. None of it
+    // is in L1 after the previous call's acquire, so each level's loads are issued together,
+    // before any of its checks: three L2 round trips instead of one per dependent field.
+    const auto *r = static_cast<const GpunetioDeviceView *>(remote.mvh);
+    const auto *l = static_cast<const GpunetioDeviceView *>(local.mvh);
+    GpunetioDeviceView rv{}, lv{};
+    if (r) {
+        rv = *r;
+    }
+    if (l) {
+        lv = *l;
+    }
     if (status) {
         if (status->mode != exec_mode_t{} && status->mode != exec_mode_t::GPUNETIO_DIRECT) {
             return NIXL_ERR_INVALID_PARAM;
@@ -345,29 +358,26 @@ submit(const memViewElem &local,
             return NIXL_ERR_REPOST_ACTIVE;
         }
     }
-    const auto *r = static_cast<const GpunetioDeviceView *>(remote.mvh);
-    if (!validView(r, gpunetio_device_view_role_remote) || channel >= r->context->channel_count ||
-        remote.index >= r->count || !bytes) {
+    if (!r || !l || !bytes || !validView(rv, gpunetio_device_view_role_remote) ||
+        !validView(lv, gpunetio_device_view_role_local) || remote.index >= rv.count ||
+        local.index >= lv.count || lv.context_cookie != rv.context_cookie ||
+        lv.execution_gpu != rv.execution_gpu) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    const auto &re = r->elems[remote.index];
+    const GpunetioDeviceContext context = *rv.context;
+    const GpunetioDeviceLane *const local_channels = lv.context->channels;
+    const GpunetioViewElem re = rv.elems[remote.index];
+    const GpunetioViewElem le = lv.elems[local.index];
     uint64_t ra, la;
-    if (!re.valid || re.peer_slot != gpunetio_remote_peer_slot ||
-        !rangeIsValid(re.base, re.length, remote.offset, bytes, &ra)) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    const auto *l = static_cast<const GpunetioDeviceView *>(local.mvh);
-    if (!validView(l, gpunetio_device_view_role_local) || local.index >= l->count ||
-        l->context_cookie != r->context_cookie || l->execution_gpu != r->execution_gpu ||
-        l->context->channels != r->context->channels) {
-        return NIXL_ERR_INVALID_PARAM;
-    }
-    const auto &le = l->elems[local.index];
-    if (!le.valid || le.peer_slot != gpunetio_local_peer_slot ||
+    if (!context.channels || channel >= context.channel_count ||
+        local_channels != context.channels || !re.valid ||
+        re.peer_slot != gpunetio_remote_peer_slot ||
+        !rangeIsValid(re.base, re.length, remote.offset, bytes, &ra) || !le.valid ||
+        le.peer_slot != gpunetio_local_peer_slot ||
         !rangeIsValid(le.base, le.length, local.offset, bytes, &la)) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    auto *lane = r->context->channels + channel;
+    auto *lane = context.channels + channel;
     // The host sets the doorbell mode when it binds the lane: read it once, outside the lock.
     const bool blue_flame = lane->blue_flame;
     // A THREAD producer needs no fence of its own: the SDK's GPU-scope release before the
