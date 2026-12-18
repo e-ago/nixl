@@ -66,6 +66,12 @@ consecutive OOB ports. GPU indices are relative to `CUDA_VISIBLE_DEVICES`:
 ./nixl_gpunetio_device_put_test <rdma-device> <oob-interface> <gid-index> <base-port> <target-gpu> <DRAM|VRAM> <source-gpu>
 ```
 
+`./nixl_gpunetio_device_put_test --abi-only` runs only the layout check, which
+the full test also runs first: PUT must reject a view of ABI 3, 4 or 6
+allocated at 48 bytes, the size of an ABI 3 or 4 view. It needs a GPU but no
+RDMA device. Run it under `compute-sanitizer` to check that the rejection reads
+nothing past the view.
+
 This test uses two native channels and a registered VRAM source. GPU threads
 generate the payload, issue a deferred statusless PUT followed by a tracked PUT,
 poll completion, and immediately reuse the source. THREAD, full WARP and BLOCK

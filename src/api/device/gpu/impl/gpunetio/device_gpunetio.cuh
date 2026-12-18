@@ -51,6 +51,23 @@ validView(const GpunetioDeviceView &view, uint32_t role) {
         view.context_cookie && view.channels && view.elems;
 }
 
+// Copies the fields of a view that standard operations use. They all lie in the first
+// gpunetio_device_view_min_size bytes, which a backend of any ABI since 3 allocates, so
+// validView() rejects another ABI's view without a read past its end.
+__device__ inline GpunetioDeviceView
+standardView(const GpunetioDeviceView &view) {
+    GpunetioDeviceView copy{};
+    copy.abi_version = view.abi_version;
+    copy.role = view.role;
+    copy.count = view.count;
+    copy.context_cookie = view.context_cookie;
+    copy.execution_gpu = view.execution_gpu;
+    copy.channel_count = view.channel_count;
+    copy.elems = view.elems;
+    copy.channels = view.channels;
+    return copy;
+}
+
 #if NIXL_GPUNETIO_DEVICE_API_HAS_SDK_PROFILE
 
 // Every SQ/CQ access below happens while the caller owns the lane (phase SCALAR),
@@ -351,10 +368,10 @@ submit(const memViewElem &local,
     const auto *l = static_cast<const GpunetioDeviceView *>(local.mvh);
     GpunetioDeviceView rv{}, lv{};
     if (r) {
-        rv = *r;
+        rv = standardView(*r);
     }
     if (l) {
-        lv = *l;
+        lv = standardView(*l);
     }
     if (status) {
         if (status->mode != exec_mode_t{} && status->mode != exec_mode_t::GPUNETIO_DIRECT) {

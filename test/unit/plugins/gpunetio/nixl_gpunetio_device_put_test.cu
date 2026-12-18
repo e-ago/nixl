@@ -114,6 +114,63 @@ transfer(nixlMemViewH local,
     __threadfence_system();
 }
 
+// A backend of another ABI allocates at least gpunetio_device_view_min_size bytes per view,
+// the size of an ABI 3 or 4 view. Under Compute Sanitizer, an allocation of exactly that size
+// also checks that the rejection reads nothing past it.
+__global__ void
+abiRejections(void *old_view, int *error) {
+    using namespace nixl::gpu;
+    using namespace nixl::gpu::impl::gpunetio;
+    GpunetioDeviceLane lane{};
+    GpunetioViewElem element{};
+    element.base = reinterpret_cast<uint64_t>(old_view);
+    element.length = 64;
+    element.valid = 1;
+    GpunetioDeviceView current{};
+    current.abi_version = gpunetio_device_view_abi_version;
+    current.context_cookie = 1;
+    current.channels = &lane;
+    current.channel_count = 1;
+    current.elems = &element;
+    current.count = 1;
+    current.role = gpunetio_device_view_role_local;
+    element.peer_slot = gpunetio_local_peer_slot;
+    if (submit<operation::put, level_t::THREAD>(
+            {&current, 0, 0}, {old_view, 0, 0}, 64, 0, 0, nullptr) != NIXL_ERR_INVALID_PARAM) {
+        atomicExch(error, 23);
+    }
+    current.role = gpunetio_device_view_role_remote;
+    element.peer_slot = gpunetio_remote_peer_slot;
+    if (submit<operation::put, level_t::THREAD>(
+            {old_view, 0, 0}, {&current, 0, 0}, 64, 0, 0, nullptr) != NIXL_ERR_INVALID_PARAM) {
+        atomicExch(error, 24);
+    }
+}
+
+void
+checkAbiRejections(int *device_error) {
+    using nixl::gpu::impl::gpunetio::gpunetio_device_view_min_size;
+    void *old_view = nullptr;
+    check(cudaMalloc(&old_view, gpunetio_device_view_min_size), "allocate old view");
+    for (uint32_t version : {uint32_t{3}, uint32_t{4}, uint32_t{6}}) {
+        check(cudaMemset(old_view, 0, gpunetio_device_view_min_size), "clear old view");
+        check(cudaMemcpy(old_view, &version, sizeof(version), cudaMemcpyHostToDevice),
+              "write old view ABI");
+        check(cudaMemset(device_error, 0, sizeof(int)), "reset ABI result");
+        abiRejections<<<1, 1>>>(old_view, device_error);
+        check(cudaGetLastError(), "launch ABI rejection");
+        check(cudaDeviceSynchronize(), "complete ABI rejection");
+        int error = 0;
+        check(cudaMemcpy(&error, device_error, sizeof(error), cudaMemcpyDeviceToHost),
+              "read ABI rejection result");
+        if (error) {
+            fail("ABI " + std::to_string(version) + " rejection device status " +
+                 std::to_string(error));
+        }
+    }
+    check(cudaFree(old_view), "free old view");
+}
+
 // Deferred and multi-chunk shapes must fail before reserving a WQE; the lane stays usable.
 __global__ void
 bfRejections(nixlMemViewH local, nixlMemViewH remote, int *error) {
@@ -151,10 +208,20 @@ launch(nixlMemViewH local,
 
 int
 main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--abi-only") {
+        int *device_error = nullptr;
+        check(cudaMalloc(&device_error, sizeof(int)), "allocate ABI result");
+        checkAbiRejections(device_error);
+        check(cudaFree(device_error), "free ABI result");
+        std::cout << "PASS ABI rejection\n";
+        return 0;
+    }
     if (argc != 8 && argc != 9) {
         std::cerr << "usage: " << argv[0]
                   << " <rdma-device> <oob-interface> <gid-index> <base-port>"
-                     " <target-gpu> <DRAM|VRAM> <source-gpu> [bf]\n";
+                     " <target-gpu> <DRAM|VRAM> <source-gpu> [bf]\n"
+                     "       "
+                  << argv[0] << " --abi-only\n";
         return 2;
     }
     try {
@@ -181,6 +248,8 @@ main(int argc, char **argv) {
         check(cudaSetDevice(source_gpu), "select source GPU");
         check(cudaMalloc(&source, allocation), "allocate source");
         check(cudaMalloc(&device_error, sizeof(int)), "allocate result");
+
+        checkAbiRejections(device_error);
 
         // Load PUT kernels before starting the resident backend progress kernel.
         cudaFuncAttributes attributes{};

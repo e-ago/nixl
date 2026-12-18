@@ -185,6 +185,8 @@ ABI 4 adds the per-lane `blue_flame` flag; DOCA 3.6 exports a BlueFlame QP with 
 generic GPU doorbell tag, so the device cannot select the notification mechanism
 from `nic_handler` alone. ABI 5 copies the context's channel array and count into each
 view, so standard operations reach their lane without loading the context.
+Standard operations read only a view's first 48 bytes, the size of an ABI 3 or 4
+view, before checking its layout ID; later layouts add fields after them.
 Rebuild device consumers with the matching backend; layout IDs are checked for
 exact equality.
 
