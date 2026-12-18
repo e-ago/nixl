@@ -75,10 +75,13 @@ unlockLane(GpunetioDeviceLane *lane) {
     deviceAtomic(lane->phase).store(phase, cuda::memory_order_release);
 }
 
+// The lane's doorbell mode is a template argument: callers read lane->blue_flame once,
+// before taking the lane, and the regular-doorbell path compiles without BlueFlame code.
+template<bool blue_flame>
 __device__ inline void
 publish(GpunetioDeviceLane *lane) {
     // BlueFlame PUTs are always published inline, never deferred.
-    if (!lane->blue_flame && lane->active_ticket != lane->next_retire) {
+    if (!blue_flame && lane->active_ticket != lane->next_retire) {
         doca_gpu_dev_verbs_submit<owned_qp_mode,
                                   DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
                                   DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(lane->qp,
@@ -87,6 +90,7 @@ publish(GpunetioDeviceLane *lane) {
 }
 
 // The scalar owner checks every CQE. Polling only the target would skip earlier errors.
+template<bool blue_flame>
 __device__ inline nixl_status_t
 progress(GpunetioDeviceLane *lane, uint64_t target) {
     uint64_t next = lane->next_retire;
@@ -94,7 +98,7 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
     while (next < target) {
         // On success the SDK has issued its NIC acquire fence and advanced cqe_ci.
         int rc = compat::pollOne<owned_qp_mode>(lane->qp, next);
-        if (rc == EBUSY && lane->blue_flame) {
+        if (blue_flame && rc == EBUSY) {
             // Amortize lane acquisition for a single in-flight PUT. Keep status
             // queries bounded so other producers can acquire the lane.
             constexpr int maxPolls = 64;
@@ -126,7 +130,7 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
 
 enum class operation { get, put };
 
-template<operation op, bool append_dump>
+template<operation op, bool append_dump, bool blue_flame>
 __device__ inline nixl_status_t
 submitLockedImpl(GpunetioDeviceLane *lane,
                  uint32_t capacity,
@@ -140,16 +144,17 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     static_assert(op == operation::get || op == operation::put,
                   "Unsupported native data operation");
     static_assert(!append_dump || op == operation::get, "DUMP is only valid for GET");
-    if (lane->blue_flame &&
-        (!compat::hasBlueFlame || op == operation::get || (flags & nixl::gpu::flags::defer) ||
-         bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE)) {
-        // A BlueFlame QP carries one 64 B WQEBB per notification. Reject shapes that
-        // would need the regular doorbell before reserving a slot or mutating status.
-        return NIXL_ERR_NOT_SUPPORTED;
+    if constexpr (blue_flame) {
+        if (!compat::hasBlueFlame || op == operation::get || (flags & nixl::gpu::flags::defer) ||
+            bytes > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE) {
+            // A BlueFlame QP carries one 64 B WQEBB per notification. Reject shapes that
+            // would need the regular doorbell before reserving a slot or mutating status.
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
     }
     // Retire the previous PUT before reusing a BlueFlame lane, including
     // requests without a status. The regular path keeps its hardware depth.
-    const uint32_t maxOutstanding = lane->blue_flame ? 1 : capacity - 1;
+    const uint32_t maxOutstanding = blue_flame ? 1 : capacity - 1;
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
     constexpr uint64_t consistency_wqes = append_dump ? 1 : 0;
     if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {
@@ -164,10 +169,11 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     do {
         // Retire before reserve: the SDK availability wait does not propagate CQ errors.
         if (lane->active_ticket - lane->next_retire >= maxOutstanding) {
-            publish(lane); // A full queue may hold deferred WQEs; nothing is added while waiting.
+            // A full queue may hold deferred WQEs; nothing is added while waiting.
+            publish<blue_flame>(lane);
             do {
                 // Retire every completed CQE, not just one, before checking capacity again.
-                if (progress(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
+                if (progress<blue_flame>(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
             } while (lane->active_ticket - lane->next_retire >= maxOutstanding);
@@ -205,11 +211,12 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                                                      chunk);
             };
             prepare(wqe);
-            if (lane->blue_flame) {
+            if constexpr (blue_flame) {
                 // The QP lock is per lane, but shared storage is per CTA. Only
                 // linear thread zero may stage a WQE, even across engines.
                 const bool stage = threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0;
-                __shared__ __align__(128) doca_gpu_dev_verbs_wqe staged;
+                // cp.async.bulk reads the staged WQE and needs only a 16 B aligned source.
+                __shared__ __align__(16) doca_gpu_dev_verbs_wqe staged;
                 if (stage) {
                     prepare(&staged);
                 }
@@ -235,9 +242,9 @@ submitLockedImpl(GpunetioDeviceLane *lane,
         // DUMP reads and discards one local byte; the GET destination stays registered
         // until this final CQE completes. Check READ and DUMP errors in the same FIFO.
         if (lane->active_ticket - lane->next_retire >= maxOutstanding) {
-            publish(lane);
+            publish<blue_flame>(lane);
             do {
-                if (progress(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
+                if (progress<blue_flame>(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
             } while (lane->active_ticket - lane->next_retire >= maxOutstanding);
@@ -254,7 +261,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
         lane->active_ticket = ticket + 1;
     }
     if (!(flags & nixl::gpu::flags::defer)) {
-        publish(lane);
+        publish<blue_flame>(lane);
     }
     if (status) {
         auto *payload = statusPayload(status);
@@ -264,7 +271,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     return NIXL_IN_PROG;
 }
 
-template<operation op>
+template<operation op, bool blue_flame>
 __device__ inline nixl_status_t
 submitLocked(GpunetioDeviceLane *lane,
              uint64_t local_address,
@@ -290,19 +297,19 @@ submitLocked(GpunetioDeviceLane *lane,
         if (compat::needsDump(lane->qp)) {
             // Leave capacity uncached: older ABI-3 consumers must still check MCST.
             constexpr bool append_dump = op == operation::get;
-            return submitLockedImpl<op, append_dump>(lane,
-                                                     capacity,
-                                                     local_address,
-                                                     local_key,
-                                                     remote_address,
-                                                     remote_key,
-                                                     bytes,
-                                                     flags,
-                                                     status);
+            return submitLockedImpl<op, append_dump, blue_flame>(lane,
+                                                                 capacity,
+                                                                 local_address,
+                                                                 local_key,
+                                                                 remote_address,
+                                                                 remote_key,
+                                                                 bytes,
+                                                                 flags,
+                                                                 status);
         }
         lane->capacity = capacity;
     }
-    return submitLockedImpl<op, false>(
+    return submitLockedImpl<op, false, blue_flame>(
         lane, capacity, local_address, local_key, remote_address, remote_key, bytes, flags, status);
 }
 
@@ -356,8 +363,10 @@ submit(const memViewElem &local,
         return NIXL_ERR_INVALID_PARAM;
     }
     auto *lane = r->context->channels + channel;
+    // The host sets the doorbell mode when it binds the lane: read it once, outside the lock.
+    const bool blue_flame = lane->blue_flame;
     if constexpr (op == operation::put && level == level_t::THREAD) {
-        if (!lane->blue_flame) {
+        if (!blue_flame) {
             __threadfence_system();
         }
     }
@@ -378,8 +387,9 @@ submit(const memViewElem &local,
                                         cuda::memory_order_acquire,
                                         cuda::memory_order_acquire)) {
             // Unlock inside this branch before leaving the loop: same-warp callers may contend.
-            const auto result =
-                submitLocked<op>(lane, la, le.key, ra, re.key, bytes, flags, status);
+            const auto result = blue_flame ?
+                submitLocked<op, true>(lane, la, le.key, ra, re.key, bytes, flags, status) :
+                submitLocked<op, false>(lane, la, le.key, ra, re.key, bytes, flags, status);
             unlockLane(lane);
             return result;
         }
@@ -411,17 +421,25 @@ pollStatus(xferStatusH &status) {
         payload->cached_status = result;
         return result;
     }
-    if (previous != gpunetio_lane_phase_posted ||
-        !phase.compare_exchange_strong(previous,
+    if (previous != gpunetio_lane_phase_posted) {
+        return NIXL_IN_PROG;
+    }
+    const bool blue_flame = lane->blue_flame;
+    if (!phase.compare_exchange_strong(previous,
                                        gpunetio_lane_phase_scalar,
                                        cuda::memory_order_acquire,
                                        cuda::memory_order_acquire)) {
         return NIXL_IN_PROG;
     }
-    publish(lane);
     // Retire every completed CQE, not only this request's, so other pollers resolve
     // on the lock-free fast path. A failure after this request keeps its success.
-    progress(lane, lane->active_ticket);
+    if (blue_flame) {
+        publish<true>(lane);
+        progress<true>(lane, lane->active_ticket);
+    } else {
+        publish<false>(lane);
+        progress<false>(lane, lane->active_ticket);
+    }
     nixl_status_t result = NIXL_IN_PROG;
     if (payload->ticket < lane->next_retire) {
         result = NIXL_SUCCESS;
