@@ -119,21 +119,20 @@ while (rc == NIXL_IN_PROG) {
 // Check rc == NIXL_SUCCESS before consuming data or reusing buffers.
 ```
 
-BlueFlame is a single-flight notification mechanism. On a `doorbell_mode=sm_bf`
-backend, a PUT waits for any previous PUT on its channel to complete before
-reserving a new slot. This also covers requests submitted without a status.
-Only thread (0, 0, 0) of each block uses the shared 64 B staging buffer.
-Other issuers use the regular doorbell on the same queue. This keeps staging
-private even when a block uses multiple engines. The SDK follows a BlueFlame
-write with a doorbell record update and a regular doorbell. Build the consumer
-with DOCA 3.6 or newer and a TMA-capable GPU target.
+On a `doorbell_mode=sm_bf` backend, thread (0, 0, 0) of each block also prepares
+its PUT work request in a shared 64 B staging buffer, and the SDK copies it to the
+channel's BlueFlame register. Other issuers use the regular doorbell on the same
+queue. This keeps staging private even when a block uses multiple engines. The SDK
+follows a BlueFlame write with a doorbell record update and a regular doorbell, so
+the NIC can always fetch the request from the queue, and PUTs keep the queue's full
+depth as in `sm_db` mode. Build the consumer with DOCA 3.6 or newer and a
+TMA-capable GPU target.
 GET, readSession acquisition, `flags::defer`,
 and PUTs larger than `DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE` return
 `NIXL_ERR_NOT_SUPPORTED` on a BlueFlame QP before a WQE is reserved. Multi-chunk
 PUTs, deferred batches, and any shape that would submit more than one 64 B
 WQEBB need the default `sm_db` mode. Host transfers, notifications, and the
-host data QPs are unchanged. The measured boundary is a 4 KiB single-flight
-PUT; multi-flight throughput and GET are out of scope.
+host data QPs are unchanged.
 
 GET, PUT and getXferStatus support THREAD, WARP and BLOCK
 cooperation with one-dimensional blocks. WARP calls require all 32 lanes of a
