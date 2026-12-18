@@ -99,7 +99,7 @@ progress(GpunetioDeviceLane *lane, uint64_t target) {
         // On success the SDK has issued its NIC acquire fence and advanced cqe_ci.
         int rc = compat::pollOne<owned_qp_mode>(lane->qp, next);
         if (blue_flame && rc == EBUSY) {
-            // Amortize lane acquisition for a single in-flight PUT. Keep status
+            // Amortize lane acquisition for BlueFlame latency. Keep status
             // queries bounded so other producers can acquire the lane.
             constexpr int maxPolls = 64;
 #pragma unroll 1
@@ -152,9 +152,6 @@ submitLockedImpl(GpunetioDeviceLane *lane,
             return NIXL_ERR_NOT_SUPPORTED;
         }
     }
-    // Retire the previous PUT before reusing a BlueFlame lane, including
-    // requests without a status. The regular path keeps its hardware depth.
-    const uint32_t maxOutstanding = blue_flame ? 1 : capacity - 1;
     const uint64_t chunks = 1 + (bytes - 1) / DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
     constexpr uint64_t consistency_wqes = append_dump ? 1 : 0;
     if (chunks + consistency_wqes > ~uint64_t{0} - lane->active_ticket) {
@@ -168,7 +165,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     size_t offset = 0;
     do {
         // Retire before reserve: the SDK availability wait does not propagate CQ errors.
-        if (lane->active_ticket - lane->next_retire >= maxOutstanding) {
+        if (lane->active_ticket - lane->next_retire >= capacity - 1) {
             // A full queue may hold deferred WQEs; nothing is added while waiting.
             publish<blue_flame>(lane);
             do {
@@ -176,7 +173,7 @@ submitLockedImpl(GpunetioDeviceLane *lane,
                 if (progress<blue_flame>(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
-            } while (lane->active_ticket - lane->next_retire >= maxOutstanding);
+            } while (lane->active_ticket - lane->next_retire >= capacity - 1);
         }
         const size_t remaining = bytes - offset;
         const size_t chunk = remaining < DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE ?
@@ -241,13 +238,13 @@ submitLockedImpl(GpunetioDeviceLane *lane,
     if constexpr (append_dump) {
         // DUMP reads and discards one local byte; the GET destination stays registered
         // until this final CQE completes. Check READ and DUMP errors in the same FIFO.
-        if (lane->active_ticket - lane->next_retire >= maxOutstanding) {
+        if (lane->active_ticket - lane->next_retire >= capacity - 1) {
             publish<blue_flame>(lane);
             do {
                 if (progress<blue_flame>(lane, lane->active_ticket) == NIXL_ERR_BACKEND) {
                     return NIXL_ERR_BACKEND;
                 }
-            } while (lane->active_ticket - lane->next_retire >= maxOutstanding);
+            } while (lane->active_ticket - lane->next_retire >= capacity - 1);
         }
         ticket = doca_gpu_dev_verbs_reserve_wq_slots<owned_qp_mode>(lane->qp, 1);
         doca_gpu_dev_verbs_wqe_prepare_dump(lane->qp,
